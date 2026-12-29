@@ -314,6 +314,13 @@ class PlannerV3Tests(unittest.TestCase):
         self.assertGreater(len(sources), 2,
                            f"how_to should include >2 sources, got {len(sources)}: {sources}")
 
+    def test_how_to_sources_includes_linkedin(self):
+        """LinkedIn has discussion capability and should be retained for how_to intent (#1543)."""
+        sources = planner._default_sources_for_intent(
+            "how_to", ["reddit", "linkedin", "x", "youtube", "hackernews"]
+        )
+        self.assertIn("linkedin", sources)
+
     def test_ncaa_tournament_is_breaking_news(self):
         intent = planner._infer_intent("NCAA tournament brackets")
         self.assertEqual("breaking_news", intent)
@@ -529,6 +536,10 @@ class IntentModifierBreadthTests(unittest.TestCase):
         self.assertFalse(planner._has_intent_modifier("Kanye West"))
         self.assertFalse(planner._has_intent_modifier("hermes agent"))
 
+    def test_has_intent_modifier_does_not_match_substring_preview(self):
+        self.assertFalse(planner._has_intent_modifier("Claude Code preview"))
+        self.assertFalse(planner._has_intent_modifier("Figma preview"))
+
     def test_fallback_fans_out_when_intent_modifier_present(self):
         plan = planner.plan_query(
             topic="Hermes Agent use cases",
@@ -572,6 +583,16 @@ class IntentModifierBreadthTests(unittest.TestCase):
         self.assertIn("INTENT-MODIFIER HANDLING", prompt)
         self.assertIn("use cases", prompt)
         self.assertIn("STRIP that phrase", prompt)
+
+    def test_prompt_includes_no_search_smuggling_rule(self):
+        prompt = planner._build_prompt(
+            topic="Seattle therapist hourly rates",
+            available_sources=["reddit", "x", "youtube"],
+            requested_sources=None,
+            depth="default",
+        )
+        self.assertIn("NO SEARCH SMUGGLING", prompt)
+        self.assertIn("unless the topic states it", prompt)
 
 
 class FallbackDefaultsTests(unittest.TestCase):
@@ -666,7 +687,7 @@ class FallbackDefaultsTests(unittest.TestCase):
 
 
 class EnablementIntentTests(unittest.TestCase):
-    """Issue Esper-Labs/last30days-com#616: "best Grok AI bot to control my
+    """A hosted service report: "best Grok AI bot to control my
     computer agent" was planned as a strict-recent comparison about Grok, so
     retrieval never looked for the tools that give Grok that capability."""
 

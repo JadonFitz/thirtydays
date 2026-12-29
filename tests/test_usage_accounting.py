@@ -27,6 +27,23 @@ def request(monkeypatch, url, payload):
     return http.post(url, {"model": "example"}, retries=1)
 
 
+@pytest.mark.parametrize("times_out", [False, True])
+def test_datafortok_post_cost_is_unknown(journal, monkeypatch, times_out):
+    url = "https://api.datafortok.com/v1/tiktok/video?wait=true"
+    if times_out:
+        def timed_out(req, timeout):
+            raise TimeoutError("response timeout")
+
+        monkeypatch.setattr(http, "_open_request", timed_out)
+        with pytest.raises(http.HTTPError):
+            http.post(url, {}, retries=1)
+    else:
+        request(monkeypatch, url, {"status": "succeeded", "results": []})
+    assert usage.read_journal(journal)["cost_unknown"] == 1
+    with sqlite3.connect(journal) as conn:
+        assert conn.execute("SELECT provider FROM attempts").fetchall() == [("datafortok",)]
+
+
 def test_perplexity_agent_records_usd_and_tokens(journal, monkeypatch):
     request(monkeypatch, "https://api.perplexity.ai/v1/agent", {
         "status": "completed",
@@ -106,7 +123,7 @@ def test_transcription_charge_without_usd_remains_unknown(journal, tmp_path, mon
 
 
 def test_brightdata_charge_without_usd_remains_unknown(journal, monkeypatch):
-    monkeypatch.setattr(brightdata, "is_installed", lambda: True)
+    monkeypatch.setattr(brightdata.shutil, "which", lambda _: "/usr/local/bin/brightdata")
     monkeypatch.setattr(brightdata.subproc, "run_with_timeout", lambda *a, **kw: subprocess.CompletedProcess([], 0, "[]", ""))
     brightdata.run_pipeline("gd_x", {}, timeout=1, config={"BRIGHTDATA_API_KEY": "dummy-key"})
     assert usage.read_journal(journal)["cost_unknown"] == 1
@@ -125,7 +142,7 @@ def test_grok_charge_without_usd_remains_unknown(journal, tmp_path, monkeypatch)
         assert cmd[:3] == ["/dummy/grok", "-p", "topic"]
         return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
-    monkeypatch.setattr(grok_x.subprocess, "run", run)
+    monkeypatch.setattr(grok_x.subproc, "run_with_timeout", run)
     assert grok_x._invoke("topic", 1) == {"text": "{}"}
     assert len(calls) == 2
     assert usage.read_journal(journal)["cost_unknown"] == 1

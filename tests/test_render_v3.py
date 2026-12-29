@@ -1,7 +1,7 @@
 import copy
 import unittest
 
-from lib import hiring_signals, render, schema
+from lib import hiring_signals, normalize, render, rerank, schema
 
 
 def sample_report() -> schema.Report:
@@ -105,6 +105,23 @@ def mixed_representative_report() -> schema.Report:
 
 
 class RenderV3Tests(unittest.TestCase):
+    def test_leading_intent_modifier_keeps_relevant_fallback_cluster(self):
+        report = sample_report()
+        report.topic = "emerging ai coding trends"
+        report.query_plan.raw_topic = report.topic
+        candidate = report.ranked_candidates[0]
+        candidate.title = "AI coding agents gain adoption"
+        candidate.snippet = "New workflows for AI coding agents"
+        rerank._apply_fallback_scores(
+            [candidate], primary_entity=rerank._primary_entity(report.topic)
+        )
+
+        text = render.render_compact(report)
+
+        self.assertNotIn("entity-miss", candidate.explanation or "")
+        self.assertIn("### 1. Grounded result", text)
+        self.assertNotIn("**Nothing solid this window.**", text)
+
     def test_render_compact_includes_cluster_first_sections(self):
         text = render.render_compact(sample_report())
         self.assertIn("# last30days v", text)
@@ -122,6 +139,86 @@ class RenderV3Tests(unittest.TestCase):
         self.assertIn("Comment (22 upvotes): This is the strongest user reaction.", text)
         self.assertIn("Insight: Users corroborate the main claim.", text)
         self.assertIn("## Source Coverage", text)
+
+
+    def test_stats_top_voices_rank_handles_by_engagement_and_keep_containers(self):
+        # #1449: a ten-post zero-like digest outranked the subject's own
+        # account; non-handle actors still rank by item count.
+        def x_post(index, author, likes):
+            return schema.SourceItem(
+                item_id=f"{author}-{index}", source="x", title="Grounded result",
+                body="x post", url=f"https://x.com/{author}/status/{index}",
+                author=author, published_at="2026-03-15", date_confidence="high",
+                engagement={"likes": likes, "reposts": 0, "replies": 0}, metadata={},
+            )
+
+        report = sample_report()
+        report.items_by_source["x"] = (
+            [x_post(i, "digest", 0) for i in range(10)]
+            + [x_post(i, "loud", 300) for i in range(3)]
+            + [x_post(0, "subject", 0)]
+        )
+        report.artifacts["resolved"] = {"x_handle": "subject"}
+
+        text = render.render_compact(report)
+
+        self.assertIn("Top voices: @loud, example.com, r/LocalLLaMA, @subject", text)
+        self.assertNotIn("@digest", text.split("Top voices:", 1)[1].splitlines()[0])
+        self.assertIn("- X: 14 items | 900likes | voices: @loud, @subject\n", text)
+
+    def test_per_source_stats_preserve_channel_counts_and_limit_the_x_subject_exception(self):
+        def post(source, index, author, likes):
+            return schema.SourceItem(
+                item_id=f"{source}-{index}", source=source, author=author,
+                title="Source item", body="A source item",
+                url=f"https://example.com/{source}/{index}",
+                engagement={"likes": likes},
+            )
+
+        report = sample_report()
+        report.artifacts["resolved"] = {"x_handle": "subject"}
+        report.items_by_source["bluesky"] = [
+            post("bluesky", 1, "subject", 0),
+            post("bluesky", 2, "active", 5),
+        ]
+        report.items_by_source["youtube"] = [
+            post("youtube", 1, "@frequent", 0),
+            post("youtube", 2, "@frequent", 0),
+            post("youtube", 3, "@active", 300),
+        ]
+        report.items_by_source["linkedin"] = [
+            post("linkedin", 1, "@Company", 0),
+            post("linkedin", 2, "@Company", 0),
+            post("linkedin", 3, "Guest author", 300),
+        ]
+
+        text = render.render_compact(report)
+
+        self.assertIn("- Bluesky: 2 items | 5likes | voices: @active\n", text)
+        self.assertIn("- YouTube: 3 items | 300likes | channels: @frequent, @active\n", text)
+        self.assertIn("- LinkedIn: 3 items | 300likes | voices: @Company, Guest author\n", text)
+
+    def test_per_source_stats_rank_bare_usernames_without_ranking_containers(self):
+        for source, label in (("tiktok", "TikTok"), ("instagram", "Instagram"), ("threads", "Threads")):
+            with self.subTest(source=source):
+                report = sample_report()
+
+                def post(index, author, likes, container=None):
+                    return schema.SourceItem(
+                        item_id=f"{source}-{index}", source=source, author=author,
+                        container=container, title="Source item", body="A source item",
+                        url=f"https://example.com/{source}/{index}", engagement={"likes": likes},
+                    )
+
+                report.items_by_source[source] = (
+                    [post(i, "digest", 0) for i in range(4)]
+                    + [post(4, "Signal", 3), post(5, "@signal", 3)]
+                    + [post(6, "Writer", 0, container="@Channel")]
+                )
+
+                text = render.render_compact(report)
+
+                self.assertIn(f"- {label}: 7 items | 6likes | voices: Signal, @Channel\n", text)
 
     def test_render_context_includes_top_clusters(self):
         text = render.render_context(sample_report())
@@ -593,9 +690,9 @@ class RenderTopCommentsTests(unittest.TestCase):
             items_by_source={}, errors_by_source={})
 
     def test_top_comments_rank_based_diversity(self):
-        """U3: a viral platform can't sweep the list -- top-3-of-each beats
-        4th-of-any. 4 YouTube videos (3 high-vote comments each) + 1 TikTok video
-        (2 low-vote comments) must still surface BOTH TikTok comments."""
+        """A viral platform can't sweep the list: every item's top comment
+        comes before any item's #2, whatever the like counts. 4 YouTube videos
+        (3 high-vote comments each) + 1 TikTok video (2 low-vote comments)."""
         yt_cands = []
         for v in range(4):
             comments = [
@@ -608,13 +705,18 @@ class RenderTopCommentsTests(unittest.TestCase):
             {"score": 40, "excerpt": "tiktok killer comment two text", "author": "ttB"},
         ])
         report = self._diversity_report(yt_cands + [tt_cand])
-        lines = render._render_top_comments(report, limit=8)
+        lines = render._render_top_comments(report, limit=10)
         blob = "\n".join(lines)
         # Both low-vote TikTok comments surface despite 12 higher-vote YouTube ones.
         self.assertIn("tiktok killer comment one text", blob)
         self.assertIn("tiktok killer comment two text", blob)
-        # TikTok's #1 appears before YouTube's 3rd-ranked comment (round-robin).
-        self.assertLess(blob.index("tiktok killer comment one"), blob.index("comment 2 text"))
+        # TikTok's top comment comes before any video's #2, and no #3 is listed.
+        self.assertLess(blob.index("tiktok killer comment one"), blob.index("comment 1 text"))
+        self.assertNotIn("comment 2 text", blob)
+        # Under a tighter limit the top comments are kept ahead of the #2s.
+        tight = "\n".join(render._render_top_comments(report, limit=6))
+        self.assertIn("tiktok killer comment one text", tight)
+        self.assertNotIn("tiktok killer comment two text", tight)
 
     def test_reddit_5_comments_renders_top_3(self):
         """Reddit candidate with 5 comments (scores 500, 200, 50, 8, 3) renders 3."""
@@ -669,19 +771,21 @@ class RenderTopCommentsTests(unittest.TestCase):
         comments = [
             {"score": 120, "excerpt": "legit fire tutorial", "author": "alice"},
             {"score": 60, "excerpt": "saved me hours", "author": "bob"},
-            {"score": 10, "excerpt": "below threshold", "author": "carol"},
+            {"score": 20, "excerpt": "below threshold", "author": "carol"},
         ]
         report = self._make_report_with_comments(source="youtube", top_comments=comments)
         text = render.render_compact(report)
         # YouTube authors render with @ prefix; "likes" label.
         self.assertIn("@alice (120 likes): legit fire tutorial", text)
         self.assertIn("@bob (60 likes): saved me hours", text)
-        # The per-candidate CARD still applies the 50-like threshold: carol (10)
+        # The per-candidate CARD still applies the 50-like threshold: carol (20)
         # does not appear on the card (colon-format line).
-        self.assertNotIn("@carol (10 likes):", text)
-        # But the cross-platform Top Community Comments list surfaces her (U3:
-        # rank-based, no absolute floor -- a low-vote comment can be gold).
-        self.assertIn('"below threshold" — @carol (10 likes)', text)
+        self.assertNotIn("@carol (20 likes):", text)
+        # The quote pool takes the video's top comment and its #2 with no
+        # 50-like floor, and nothing below them: carol is the video's #3.
+        self.assertIn('"legit fire tutorial" 🔴 @alice on YouTube · 120 likes', text)
+        self.assertIn('"saved me hours" 🔴 @bob on YouTube · 60 likes', text)
+        self.assertNotIn("@carol", text)
 
     def test_reddit_comment_without_author_falls_back_to_legacy_label(self):
         """When author is missing or [deleted], render falls back to 'Comment (...)'."""
@@ -726,12 +830,14 @@ class RenderTopCommentsTests(unittest.TestCase):
         self.assertIn("@b (600 likes): so real", text)
         # Card still applies the 500 threshold: c (400) not on the card.
         self.assertNotIn("@c (400 likes):", text)
-        # Community list surfaces c (it's the item's #3, within the 3-per-item cap;
-        # U3 drops the absolute floor there).
-        self.assertIn('"below tt threshold" — @c (400 likes)', text)
-        # d (50) is the item's 4th comment -> dropped by the 3-per-item cap, so it
-        # never appears anywhere.
+        # The quote pool holds the video's top two quotable comments: "so
+        # real" is too short to quote, so c takes the #2 position, and d, the
+        # next one down, stays out.
+        self.assertIn('"this aged well" 🎵 @a on TikTok · 2,000 likes', text)
+        self.assertIn('"below tt threshold" 🎵 @c on TikTok · 400 likes', text)
+        self.assertNotIn("@b on TikTok", text)
         self.assertNotIn("@d (50 likes)", text)
+        self.assertNotIn("@d on TikTok", text)
 
 
 class RenderBestTakesCompactTests(unittest.TestCase):
@@ -1091,6 +1197,18 @@ class YoutubeFooterTranscriptRatioTests(unittest.TestCase):
         text = render.render_compact(report)
         self.assertIn("5/6 with transcripts", text)
 
+    def test_first_pass_captions_without_highlights_count_in_the_report(self):
+        report = self._build_youtube_report([])
+        rows = [
+            {"video_id": "captioned", "transcript_snippet": "The grinder costs nineteen dollars."},
+            {"video_id": "written", "description": "A written description."},
+        ]
+        report.items_by_source["youtube"] = normalize.normalize_source_items(
+            "youtube", [dict(row, date="2026-04-15") for row in rows],
+            report.range_from, report.range_to,
+        )
+        self.assertIn("1/2 with transcripts", render.render_compact(report))
+
     def test_full_transcripts_renders_ratio(self):
         # All 3 transcripts captured - still shows ratio for consistency.
         report = self._build_youtube_report([True] * 3)
@@ -1265,10 +1383,11 @@ class TestRenderTopCommentsBlock(unittest.TestCase):
     def _cand(self, cid, source, score, body, author="u1", url=None):
         u = url or f"https://example.com/{source}/{cid}"
         item = schema.SourceItem(
-            item_id=f"i-{cid}", source=source, title=f"Post {cid}", body="b", url=u,
+            item_id=f"i-{cid}", source=source, title=f"test Post {cid}", body="b", url=u,
             container="c", published_at="2026-03-15", date_confidence="high",
             engagement={"score": 100, "num_comments": 10},
-            metadata={"top_comments": [{"score": score, "excerpt": body, "author": author}]},
+            metadata={"top_comments": [
+                {"score": score, "excerpt": body, "author": author, "depth": 0}]},
         )
         return schema.Candidate(
             candidate_id=cid, item_id=f"i-{cid}", source=source, title=f"Post {cid}", url=u,
@@ -1352,17 +1471,6 @@ class TestRenderTopCommentsBlock(unittest.TestCase):
         end_i = text.index("END EVIDENCE FOR SYNTHESIS")
         blk_i = text.index("## Top Community Comments")
         self.assertTrue(open_i < blk_i < end_i, "block must sit inside the EVIDENCE envelope")
-
-    def test_sorted_by_normalized_vote_cross_platform(self):
-        # Equal raw 600: Reddit normalizes higher than TikTok (smaller reference),
-        # so the Reddit gem ranks above the TikTok line despite same raw count.
-        # TikTok 600 is above its 500 min-score threshold so it isn't filtered.
-        report = self._report(
-            [self._cand("r", "reddit", 600, "reddit gem line here"),
-             self._cand("t", "tiktok", 600, "low tiktok line here")],
-            representative_ids=["r"])
-        block = render.render_compact(report).split("## Top Community Comments", 1)[1]
-        self.assertLess(block.index("reddit gem"), block.index("low tiktok"))
 
     def test_entries_carry_url(self):
         report = self._report(
@@ -1459,11 +1567,9 @@ class TestPolymarketTopMarkets(unittest.TestCase):
         self.assertNotIn(": Yes ", line)
         self.assertIn("65%", line)
 
-    def test_no_outcome_is_suppressed(self):
+    def test_no_outcome_keeps_its_label_and_price(self):
         item = self._pm_item("Will the bill pass this session?", "No", 0.30)
-        line = render._polymarket_top_markets([item])[0]
-        self.assertNotIn(": No ", line)
-        self.assertIn("30%", line)
+        self.assertEqual(render._polymarket_top_markets([item]), ["bill pass this session: No 30%"])
 
     def test_redundant_lead_token_is_suppressed(self):
         # Outcome name duplicates the descriptor's first token -> no doubling.

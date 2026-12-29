@@ -48,6 +48,9 @@ dashboard/dist/
 research/*.db
 research/*.db-*
 
+# Rust accelerator build outputs
+/rust/target/
+
 # Internal planning docs (ce:plan output) — keep local, don't publish
 docs/plans/
 docs/brainstorms/
