@@ -17,6 +17,8 @@ concurrency:
 jobs:
   canary:
     name: Reddit canary
+    # Upstream maintainer automation; skipped on this fork.
+    if: github.repository == 'mvanhorn/last30days-skill'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

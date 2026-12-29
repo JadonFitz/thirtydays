@@ -17,9 +17,10 @@ updates merge cleanly.
 | `.github/workflows/research-auto.yml` | Runs research on the 1st and 15th, saves to `research/`, commits, which redeploys the dashboard. |
 
 Upstream maintainer automation that does not apply to this fork is switched
-off: `changelog-guard.yml` and `scorecard.yml` only run on the upstream repo
-(their files stay because upstream tests read them), and `dependabot.yml` is
-removed so the fork doesn't get dependency PRs.
+off: `changelog-guard.yml`, `scorecard.yml`, `star-history.yml` and
+`reddit-canary.yml` only run on the upstream repo (their files stay because
+upstream tests read them), and `dependabot.yml` is removed so the fork doesn't
+get dependency PRs.
 
 ## Auto Research setup
 
@@ -49,7 +50,9 @@ git remote add upstream https://github.com/mvanhorn/last30days-skill  # once
 git fetch upstream main
 git checkout -b update-upstream
 git merge upstream/main
-# Keep the repository guard on changelog-guard.yml and scorecard.yml,
-# and keep .github/dependabot.yml deleted, if the merge brings them back.
+# Keep the repository guard on changelog-guard.yml, scorecard.yml,
+# star-history.yml and reddit-canary.yml, and keep .github/dependabot.yml
+# deleted, if the merge brings them back. Give any new scheduled upstream
+# workflow the same guard.
 uv run pytest -n auto
 ```

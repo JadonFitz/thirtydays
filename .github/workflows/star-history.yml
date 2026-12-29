@@ -17,6 +17,8 @@ concurrency:
 jobs:
   update:
     name: Update star history SVGs
+    # Upstream maintainer automation; skipped on this fork.
+    if: github.repository == 'mvanhorn/last30days-skill'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
