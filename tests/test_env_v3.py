@@ -1,3 +1,4 @@
+import sys
 import os
 import unittest
 from pathlib import Path
@@ -147,29 +148,61 @@ class XurlSafePathGatingTests(unittest.TestCase):
         self.assertEqual(["xurl"], chain)
 
 
+@mock.patch("lib.threads.browser_installed", new=lambda: True)
 class ThreadsAvailabilityTests(unittest.TestCase):
-    """Threads is in the SC default-on family: same key, same per-call cost
-    shape as TikTok / Instagram, so the same default-on rule applies.
-    Suppression goes through EXCLUDE_SOURCES, not gated opt-in."""
+    """Threads is keyless: availability means a Playwright browser can run.
 
-    def test_threads_available_with_sc_key_only(self):
-        self.assertTrue(env.is_threads_available({"SCRAPECREATORS_API_KEY": "k"}))
+    Scheduling is gated separately by INCLUDE_SOURCES in the pipeline's
+    available_sources (see TestScrapeCreatorsTierGating); the predicate only
+    reports whether the browser path exists.
+    """
 
-    def test_threads_unavailable_without_sc_key(self):
-        self.assertFalse(env.is_threads_available({}))
-        self.assertFalse(env.is_threads_available({"INCLUDE_SOURCES": "threads"}))
+    BROWSER = {"LAST30DAYS_THREADS_PYTHON": sys.executable}
 
-    def test_threads_availability_predicate_is_key_only(self):
-        """is_threads_available is availability-only (key present).
+    def test_threads_available_without_any_key(self):
+        self.assertTrue(env.is_threads_available(dict(self.BROWSER)))
 
-        Scheduling is gated separately by INCLUDE_SOURCES in the pipeline's
-        available_sources (see TestScrapeCreatorsTierGating) — the predicate
-        itself only reports whether the credential exists.
-        """
-        self.assertTrue(env.is_threads_available({
-            "SCRAPECREATORS_API_KEY": "k",
-            "INCLUDE_SOURCES": "",
+    def test_threads_off_switch(self):
+        self.assertFalse(env.is_threads_available({
+            **self.BROWSER, "LAST30DAYS_THREADS_BROWSER": "off",
         }))
+
+    def test_sc_key_makes_threads_available_without_browser(self):
+        from lib import threads
+        with mock.patch.object(threads, "browser_command", return_value=None):
+            self.assertTrue(env.is_threads_available({"SCRAPECREATORS_API_KEY": "k"}))
+
+    def test_threads_availability_predicate_ignores_include_sources(self):
+        self.assertTrue(env.is_threads_available({**self.BROWSER, "INCLUDE_SOURCES": ""}))
+
+
+class TikTokApifyTokenTests(unittest.TestCase):
+    """APIFY_API_TOKEN is a legacy alias only; it was never wired to an actor.
+
+    Found by grain-lu in #1533: the old fallback sent the Apify token to
+    ScrapeCreators and marked TikTok ready with no usable key.
+    """
+
+    def test_tiktok_token_never_falls_back_to_apify(self):
+        self.assertEqual(env.get_tiktok_token({"APIFY_API_TOKEN": "legacy"}), "")
+        self.assertEqual(
+            env.get_tiktok_token({"APIFY_API_TOKEN": "legacy",
+                                  "SCRAPECREATORS_API_KEY": "sc"}),
+            "sc",
+        )
+
+    def test_tiktok_unavailable_on_apify_only_config(self):
+        # The Apify token never arms TikTok; only the keyless lane (yt-dlp plus
+        # a discovery backend) can, so take yt-dlp away to see the token alone.
+        from lib import youtube_yt
+        with mock.patch.object(youtube_yt, "is_ytdlp_installed", return_value=False):
+            self.assertFalse(env.is_tiktok_available({"APIFY_API_TOKEN": "legacy"}))
+        self.assertTrue(env.is_tiktok_available({"SCRAPECREATORS_API_KEY": "sc"}))
+
+    def test_instagram_token_never_falls_back_to_apify(self):
+        self.assertEqual(env.get_instagram_token({"APIFY_API_TOKEN": "legacy"}), "")
+        self.assertEqual(env.get_instagram_token({"SCRAPECREATORS_API_KEY": "sc"}), "sc")
+
 
 if __name__ == "__main__":
     unittest.main()
