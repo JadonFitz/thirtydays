@@ -167,7 +167,11 @@ def main():
     print(f"Wrote {out} ({len(files)} files)")
 
     src_html = Path(__file__).parent / "index.html"
-    shutil.copy(src_html, DIST_DIR / "index.html")
+    publishable = os.environ.get("RESEARCH_PUBLIC_SUPABASE_KEY", "")
+    if publishable and not re.fullmatch(r"sb_publishable_[A-Za-z0-9_-]+", publishable):
+        raise ValueError("Research sync needs a publishable browser key")
+    html = src_html.read_text(encoding="utf-8").replace("__RESEARCH_PUBLIC_KEY__", publishable)
+    (DIST_DIR / "index.html").write_text(html, encoding="utf-8")
     print(f"Copied index.html → dist/")
 
 
