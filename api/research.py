@@ -3,10 +3,12 @@
 GET  /api/research  -> status of the latest Auto Research run
 POST /api/research  -> start a run on main (body: {"topics": "optional, comma separated"})
 
-Both need the dashboard passcode in the X-Passcode header.
+Both accept an owner-verified Supabase session or the legacy X-Passcode.
 
 Environment variables (Vercel project settings):
-  RESEARCH_PASSCODE      passcode typed into the dashboard
+  RESEARCH_PASSCODE      optional legacy dashboard passcode
+  RESEARCH_OWNER_ID      Supabase user ID authorized to run research
+  RESEARCH_PUBLIC_SUPABASE_KEY  publishable key for token validation
   GITHUB_DISPATCH_TOKEN  fine-grained GitHub token for this repo only,
                          with "Actions: Read and write" permission
   GITHUB_REPO            optional, defaults to JadonFitz/thirtydays
@@ -57,6 +59,24 @@ def _latest_run(token):
     }
 
 
+def _is_owner(bearer):
+    """Validate with Supabase Auth itself; never trust client JWT claims."""
+    owner = os.environ.get("RESEARCH_OWNER_ID", "")
+    key = os.environ.get("RESEARCH_PUBLIC_SUPABASE_KEY", "")
+    if not owner or not key or len(bearer) > 8192:
+        return False
+    req = urllib.request.Request(
+        "https://wfxskefsgwzxopclnysz.supabase.co/auth/v1/user",
+        headers={"apikey": key, "Authorization": bearer},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as response:
+            user = json.load(response)
+        return user.get("id") == owner and bool(user.get("email_confirmed_at"))
+    except Exception:
+        return False
+
+
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
         token = self._authorize()
@@ -104,14 +124,20 @@ class handler(BaseHTTPRequestHandler):
         self._json({"started": True}, 202)
 
     def _authorize(self):
-        """Return the GitHub token if the passcode matches, else send an error."""
+        """Authorize the designated owner, or the existing legacy passcode."""
         expected = os.environ.get("RESEARCH_PASSCODE", "")
         token = os.environ.get("GITHUB_DISPATCH_TOKEN", "")
-        if not expected or not token:
+        if not token:
             self._json({"error": "The run button isn't set up yet"}, 503)
             return None
+        bearer = self.headers.get("Authorization", "")
+        if bearer.startswith("Bearer "):
+            if _is_owner(bearer):
+                return token
+            self._json({"error": "Session expired or unauthorized. Sign in again in Settings."}, 401)
+            return None
         given = self.headers.get("X-Passcode", "")
-        if not hmac.compare_digest(given.encode(), expected.encode()):
+        if not expected or not hmac.compare_digest(given.encode(), expected.encode()):
             time.sleep(1)  # slow down guessing
             self._json({"error": "Wrong passcode"}, 401)
             return None
