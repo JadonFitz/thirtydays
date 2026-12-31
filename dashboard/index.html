@@ -761,21 +761,33 @@ function closeSettings(e) {
 
 // ── RUN RESEARCH ──────────────────────────────────────────────────────────────
 const RUN_PASS_KEY = "run_passcode";
-let runPoll = null;
-
+let runPoll = null, runEpoch = 0, checkingRun = false, startingRun = false;
+let lastRun = null, runPending = false, runKnown = false, awaitingAck = false;
 function savedPass() { try { return localStorage.getItem(RUN_PASS_KEY) || ""; } catch { return ""; } }
+function isRunOpen(){return document.getElementById("run-modal").classList.contains("open");}
+function updateRunButton(){
+  const btn=document.getElementById("run-go");
+  btn.disabled=startingRun||runPending||awaitingAck||checkingRun||(!runKnown&&!!session);
+  btn.textContent=startingRun?"Starting…":runPending?"Research running…":awaitingAck?"Checking status…":"Run now";
+}
+function queueRunCheck(delay=15000){
+  clearTimeout(runPoll);
+  if(isRunOpen())runPoll=setTimeout(()=>{runPoll=null;refreshRun()},delay);
+}
 function openRun() {
-  const saved = savedPass();
-  document.getElementById("run-pass").value = saved;
-  document.getElementById("run-remember").checked = !!saved;
+  const saved=savedPass();
+  document.getElementById("run-pass").value=saved;
+  document.getElementById("run-remember").checked=!!saved;
   document.getElementById("run-modal").classList.add("open");
   document.getElementById("legacy-run-auth").hidden=!!session;
-  if (session || saved) refreshRun();
+  if(session||saved)refreshRun();
+  else setRunStatus("Sign in using Settings or enter the legacy passcode.");
+  updateRunButton();
 }
 function closeRun(e) {
   if (!e || e.target===document.getElementById("run-modal")) {
     document.getElementById("run-modal").classList.remove("open");
-    clearInterval(runPoll); runPoll = null;
+    clearTimeout(runPoll);runPoll=null;
   }
 }
 function runPass() {
@@ -808,42 +820,63 @@ async function runApi(method, body) {
     auth={"X-Passcode":pass};
   }
   const res = await fetch("/api/research", {
+    cache:"no-store",
     method,
     headers: { "Content-Type": "application/json", ...auth },
     body: body ? JSON.stringify(body) : undefined,
   });
-  let data = {};
-  try { data = await res.json(); } catch {}
+  let data;
+  try { data = await res.json(); } catch { throw Error("Invalid server response"); }
   return { ok: res.ok, status: res.status, data };
 }
+
+function displayRun(run){
+  lastRun=run;runKnown=true;runPending=!!run&&run.status!=="completed";
+  awaitingAck=false;setRunStatus(describeRun(run));
+  updateRunButton();
+}
+function statusUnavailable(){
+  const last=lastRun?describeRun(lastRun)+"<br>":"";
+  setRunStatus(last+'<span class="hint">Status temporarily unavailable. A submitted run may still be running. Retrying…</span>');
+  queueRunCheck(5000);
+}
 async function refreshRun() {
+  if(!isRunOpen()||checkingRun||startingRun)return;
+  const epoch=runEpoch;
+  checkingRun=true;updateRunButton();
   try {
-    const r = await runApi("GET");
-    if (!r) return;
-    if (!r.ok) { setRunStatus(`<span class="bad">${escHtml(r.data.error || "Couldn't load status")}</span>`); return; }
-    setRunStatus(describeRun(r.data.run));
-    const active = r.data.run && r.data.run.status !== "completed";
-    if (active && !runPoll) runPoll = setInterval(refreshRun, 15000);
-    if (!active && runPoll) { clearInterval(runPoll); runPoll = null; }
-  } catch { setRunStatus('<span class="bad">Couldn\'t reach the server.</span>'); }
+    const r=await runApi("GET");
+    if(!r||epoch!==runEpoch)return;
+    if(!r.ok){
+      if(r.status===401){setRunStatus(escHtml(r.data.error||"Sign in again to check status."));return;}
+      statusUnavailable();return;
+    }
+    if(!Object.prototype.hasOwnProperty.call(r.data,"run")){statusUnavailable();return;}
+    displayRun(r.data.run);
+    if(runPending)queueRunCheck();
+  } catch { if(epoch===runEpoch)statusUnavailable(); }
+  finally { checkingRun=false;updateRunButton(); }
 }
 async function startRun() {
-  const btn = document.getElementById("run-go");
-  btn.disabled = true;
+  if(startingRun||checkingRun||runPending||awaitingAck)return;
+  if(session&&!runKnown){refreshRun();return;}
+  startingRun=true;runEpoch++;clearTimeout(runPoll);runPoll=null;updateRunButton();
   try {
-    const topics = document.getElementById("run-topics").value.trim();
-    const r = await runApi("POST", { topics });
-    if (!r) return;
-    if (r.ok) {
-      toast("Research run started");
-      setRunStatus("<b>Queued</b> · starting up…");
-      setTimeout(refreshRun, 5000);
-    } else {
-      setRunStatus(`<span class="bad">${escHtml(r.data.error || "Couldn't start the run")}</span>`);
-      if (r.data.run) setTimeout(refreshRun, 1000);
+    const topics=document.getElementById("run-topics").value.trim();
+    const r=await runApi("POST",{topics});
+    if(!r)return;
+    if(r.ok&&r.data.started){
+      awaitingAck=true;runPending=true;
+      setRunStatus("<b>Queued</b> · starting up…");toast("Research run started");queueRunCheck(5000);
+    }else if(r.status===409&&r.data.run){
+      displayRun(r.data.run);queueRunCheck();
+    }else if(r.status>=500||r.ok){
+      awaitingAck=true;statusUnavailable();
+    }else{
+      setRunStatus('<span class="bad">'+escHtml(r.data.error||"Could not start the run")+'</span>');
     }
-  } catch { setRunStatus('<span class="bad">Couldn\'t reach the server.</span>'); }
-  finally { btn.disabled = false; }
+  } catch { awaitingAck=true;statusUnavailable(); }
+  finally { startingRun=false;updateRunButton(); }
 }
 
 // ── UTILS ─────────────────────────────────────────────────────────────────────
