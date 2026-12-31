@@ -311,7 +311,18 @@ main{flex:1;padding:16px;max-width:600px;margin:0 auto;width:100%}
 <!-- Settings Modal -->
 <div class="modal-bg" id="settings-modal" onclick="closeSettings(event)">
   <div class="modal">
-    <h2>Settings</h2>
+    <h2>Settings</h2><div class="field" style="max-height:48dvh;overflow:auto">
+<label>Private chat history</label>
+<p id="cloud-status" aria-live="polite" class="hint" style="margin-bottom:10px"></p>
+<form id="invite-form" hidden onsubmit="finishInvite(event)"><label for="first-pass">Choose a password for 600 and Last30Days</label><input id="first-pass" type="password" autocomplete="new-password" minlength="12" placeholder="12 characters or more" required style="font-size:16px;margin-bottom:10px"><button class="btn btn-primary" type="submit">Set password</button></form>
+<form id="sign-form" onsubmit="signIn(event)">
+<input id="cloud-email" type="email" autocomplete="username" aria-label="Email" placeholder="Email" required style="font-size:16px;margin-bottom:8px">
+<input id="cloud-pass" type="password" autocomplete="current-password" aria-label="Password" placeholder="Password" required style="font-size:16px;margin-bottom:8px">
+<button class="btn btn-primary" type="submit">Sign in & sync</button>
+</form>
+<div id="cloud-buttons" hidden><button class="btn btn-primary" onclick="syncChat()">Sync now</button> <button class="btn btn-secondary" onclick="signOut()">Sign out</button></div>
+<button class="btn btn-secondary" style="margin-top:8px" onclick="exportChat()">Export visible chat</button>
+<p class="hint">Signed-in questions and replies are saved across devices. Your research passcode stays on this device.</p></div>
     <div class="field">
       <label>Daily Chat Limit</label>
       <div style="font-size:13px;color:var(--t2);padding:4px 0">
@@ -582,7 +593,7 @@ function researchCard(f, i, sent="neu") {
           <span style="font-size:10px;font-weight:600;padding:2px 6px;border-radius:4px;
             background:${color}22;color:${color};margin-left:6px;vertical-align:middle">${label}</span>
         </div>
-        <div class="r-date">${f.date||"undated"} · ${f.filename}</div>
+        <div class="r-date">${f.date||"undated"} · ${escHtml(f.filename)}</div>
         <div class="r-preview">${escHtml(f.preview)}</div>
       </div>
       <div class="r-chev">▾</div>
@@ -614,6 +625,7 @@ function renderChat() {
      </div>`;
 
   main.innerHTML = `<div class="chat-wrap">
+    <button class="btn-secondary" style="padding:7px;font-size:12px;border-radius:9px" onclick="openSettings()" id="archive-badge">${escHtml(el("cloud-status").textContent)}</button>
     <div class="chat-messages" id="chat-msgs">${msgsHtml}</div>
     <div class="chat-input-row">
       <textarea class="chat-in" id="chat-in" rows="1" placeholder="Ask about your research…"
@@ -646,7 +658,7 @@ function scrollChat() {
 }
 
 async function sendChat() {
-  if (chatPending) return;
+  if (chatPending || syncing) return;
   const inp = document.getElementById("chat-in");
   const msg = inp?.value.trim();
   if (!msg) return;
@@ -680,18 +692,19 @@ async function sendChat() {
     const res = await fetch("/api/chat", {
       method:"POST",
       headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({messages: chatHistory, system})
+      body: JSON.stringify({messages: chatHistory.slice(-19), system})
     });
     const json = await res.json();
     const reply = json.reply || json.error || "Something went wrong.";
     chatHistory.push({role:"assistant", content:reply});
+    if(res.ok&&json.reply)enqueue(msg,reply);
     document.getElementById("typing")?.remove();
     msgsEl.insertAdjacentHTML("beforeend", renderMsg({role:"assistant",content:reply}));
   } catch(e) {
     document.getElementById("typing")?.remove();
     msgsEl.insertAdjacentHTML("beforeend",
       `<div class="msg msg-ai"><div class="msg-avatar">🤖</div>
-       <div class="msg-bubble" style="color:var(--red)">Error: ${e.message}</div></div>`);
+       <div class="msg-bubble" style="color:var(--red)">Error: ${escHtml(e.message)}</div></div>`);
   }
 
   chatPending = false;
@@ -847,9 +860,114 @@ function toast(msg) {
   setTimeout(()=>el.classList.remove("show"), 2200);
 }
 function escHtml(s){ return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;") }
-function escAttr(s){ return String(s||"").replace(/\\/g,"\\\\").replace(/'/g,"\\'") }
+function escAttr(s){ return escHtml(s).replace(/\\/g,"\\\\").replace(/'/g,"\\'") }
 
-boot();
+const archiveURL='https://wfxskefsgwzxopclnysz.supabase.co', publicKey='__RESEARCH_PUBLIC_KEY__';
+const el=id=>document.getElementById(id);
+let session=null, syncing=false, generation=0;
+function cloudStatus(text){
+  el('cloud-status').textContent=text;
+  el('sign-form').hidden=!!session;
+  el('cloud-buttons').hidden=!session;
+  const banner=el('archive-badge'); if(banner)banner.textContent=text;
+}
+function saveSession(s){
+  session=s;
+  try{if(s)localStorage.setItem('research-session-v1',JSON.stringify(s));else localStorage.removeItem('research-session-v1')}catch{}
+}
+async function cloudRequest(route,body,token,extra={}){
+  const res=await fetch(archiveURL+route,{method:body?'POST':'GET',headers:{apikey:publicKey,...(token?{Authorization:'Bearer '+token}:{}),'Content-Type':'application/json',...extra},body:body?JSON.stringify(body):undefined});
+  if(!res.ok)throw Error('Sync failed ('+res.status+')');
+  return res.status===204||res.status===201?null:res.json();
+}
+async function signIn(e){
+  e.preventDefault();if(chatPending||syncing)return;
+  if(!publicKey.startsWith("sb_publishable_")){cloudStatus("Sync is not configured on this deployment");return;}
+  if(chatHistory.length&&!confirm('Sign in and replace this temporary view with your saved chats? Export first to keep a separate copy.'))return;
+  const pwd=el('cloud-pass');const password=pwd.value;pwd.value='';
+  cloudStatus('Signing in…');
+  try{
+    const s=await cloudRequest('/auth/v1/token?grant_type=password',{email:el('cloud-email').value.trim(),password});
+    generation++;saveSession(s);chatHistory=[];await syncChat(true);
+  }catch{cloudStatus('Sign-in failed. Check email and password.')}
+}
+function signOut(){
+  if(chatPending||syncing){toast("Wait for sync to finish");return;}
+  const old=session;generation++;saveSession(null);chatHistory=[];el('cloud-email').value='';
+  if(old)fetch(archiveURL+'/auth/v1/logout?scope=local',{method:'POST',headers:{apikey:publicKey,Authorization:'Bearer '+old.access_token}}).catch(()=>{});
+  if(activeCat==='chat')renderChat();cloudStatus('Signed out · temporary chat');
+}
+function enqueue(question,answer){
+  if(!session)return;
+  const key='pending-'+session.user.id;
+  try{
+    const q=JSON.parse(localStorage.getItem(key)||'[]');
+    q.push({id:crypto.randomUUID(),question,answer,created_at:new Date().toISOString()});
+    localStorage.setItem(key,JSON.stringify(q));
+  }catch{cloudStatus('Storage unavailable · export this chat');return}
+  syncChat(false);
+}
+async function syncChat(pull=true){
+  if(!session||syncing||(chatPending&&pull))return;
+  const epoch=generation;syncing=true;cloudStatus('Syncing…');
+  try{
+    if(session.expires_at*1000<Date.now()+60000){
+      const next=await cloudRequest('/auth/v1/token?grant_type=refresh_token',{refresh_token:session.refresh_token});
+      if(generation!==epoch)return;
+      saveSession(next);
+    }
+    const token=session.access_token,key='pending-'+session.user.id;
+    const pending=()=>JSON.parse(localStorage.getItem(key)||'[]');
+    for(const turn of pending()){
+      await cloudRequest('/rest/v1/chat_turns?on_conflict=id',turn,token,{Prefer:'resolution=ignore-duplicates,return=minimal'});
+      if(epoch!==generation)return;
+      localStorage.setItem(key,JSON.stringify(pending().filter(t=>t.id!==turn.id)));
+    }
+    if(pull){
+      const rows=await cloudRequest('/rest/v1/chat_turns?select=question,answer&order=created_at.desc,id.desc&limit=60',null,token);
+      if(epoch!==generation||chatPending||pending().length)return;
+      chatHistory=rows.reverse().flatMap(t=>[{role:'user',content:t.question},{role:'assistant',content:t.answer}]);
+      if(activeCat==='chat'&&!el('chat-in')?.value)renderChat();
+    }
+    cloudStatus(pending().length?'Pending · sync again':'Synced · latest 60 turns');
+  }catch{cloudStatus('Sync paused · retry or sign in again');el('sign-form').hidden=false}
+  finally{syncing=false}
+}
+function exportChat(){
+ const link=document.createElement('a');
+ link.href=URL.createObjectURL(new Blob([JSON.stringify(chatHistory,null,2)],{type:'application/json'}));
+ link.download='research-chat-'+new Date().toISOString().slice(0,10)+'.json';link.click();
+ setTimeout(()=>URL.revokeObjectURL(link.href),3000);
+}
+try{session=JSON.parse(localStorage.getItem('research-session-v1')||'null')}catch{}
+cloudStatus(session?'Checking saved chats…':'Sign in to sync · temporary chat');
+addEventListener('online',()=>syncChat());
+addEventListener('storage',e=>{if(e.key==='research-session-v1'&&!e.newValue){generation++;session=null;chatHistory=[];if(activeCat==='chat')renderChat();cloudStatus('Signed out')}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!invite&&session&&!el('chat-in')?.value)syncChat()});
+
+let invite=null;
+async function finishInvite(e){
+ e.preventDefault(); if(!invite)return;
+ const input=el('first-pass'),pwd=input.value;input.value='';
+ try {
+  const res=await fetch(archiveURL+'/auth/v1/user',{method:'PUT',headers:{apikey:publicKey,Authorization:'Bearer '+invite,'Content-Type':'application/json'},body:JSON.stringify({password:pwd})});
+  if(!res.ok)throw Error();
+  const account=await res.json();invite=null;el('invite-form').hidden=true;
+  el('cloud-email').value=account.email;
+  cloudStatus('Password saved. Sign in here and in 600 using the same email and password.');
+ }catch{el('cloud-status').textContent='Could not set password. Try a stronger password or request a fresh invitation.'}
+}
+function acceptInvite(){
+ const params=new URLSearchParams(location.hash.slice(1));
+ if(!['invite','recovery'].includes(params.get('type'))||!params.get('access_token'))return false;
+ invite=params.get('access_token');
+ history.replaceState(null,'',location.pathname+location.search);
+ openSettings();el('sign-form').hidden=true;el('cloud-buttons').hidden=true;
+ el('invite-form').hidden=false;el('cloud-status').textContent='Complete setup for your personal apps.';
+ return true;
+}
+const isInvite=acceptInvite();
+boot().then(()=>{if(!isInvite)syncChat()});
 </script>
 </body>
 </html>
