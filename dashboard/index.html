@@ -322,7 +322,7 @@ main{flex:1;padding:16px;max-width:600px;margin:0 auto;width:100%}
 </form>
 <div id="cloud-buttons" hidden><button class="btn btn-primary" onclick="syncChat()">Sync now</button> <button class="btn btn-secondary" onclick="signOut()">Sign out</button></div>
 <button class="btn btn-secondary" style="margin-top:8px" onclick="exportChat()">Export visible chat</button>
-<p class="hint">Signed-in questions and replies are saved across devices. Your research passcode stays on this device.</p></div>
+<p class="hint">Signed-in questions and replies are saved across devices. Your sign-in also unlocks the Run Research button.</p></div>
     <div class="field">
       <label>Daily Chat Limit</label>
       <div style="font-size:13px;color:var(--t2);padding:4px 0">
@@ -342,10 +342,10 @@ main{flex:1;padding:16px;max-width:600px;margin:0 auto;width:100%}
     <h2>Run research</h2>
     <div class="field">
       <label>Latest run</label>
-      <div class="run-status" id="run-status">Enter your passcode to see it.</div>
+      <div class="run-status" id="run-status">Sign in to see the latest run.</div>
     </div>
-    <div class="field">
-      <label for="run-pass">Passcode</label>
+    <div class="field" id="legacy-run-auth">
+      <label for="run-pass">Legacy research passcode (or sign in from Settings)</label>
       <input id="run-pass" type="password" autocomplete="current-password" placeholder="passcode">
       <label class="run-remember"><input type="checkbox" id="run-remember"> Remember on this device</label>
     </div>
@@ -769,7 +769,8 @@ function openRun() {
   document.getElementById("run-pass").value = saved;
   document.getElementById("run-remember").checked = !!saved;
   document.getElementById("run-modal").classList.add("open");
-  if (saved) refreshRun();
+  document.getElementById("legacy-run-auth").hidden=!!session;
+  if (session || saved) refreshRun();
 }
 function closeRun(e) {
   if (!e || e.target===document.getElementById("run-modal")) {
@@ -797,11 +798,18 @@ function describeRun(run) {
   return `${state} · started ${escHtml(when)}${link}`;
 }
 async function runApi(method, body) {
-  const pass = runPass();
-  if (!pass) { setRunStatus('<span class="bad">Enter your passcode first.</span>'); return null; }
+  let auth={};
+  if(session){
+    if(session.expires_at*1000<Date.now()+60000) await syncChat(false);
+    auth={Authorization:"Bearer "+session.access_token};
+  }else{
+    const pass=runPass();
+    if(!pass){setRunStatus('<span class="bad">Sign in using Settings or enter the legacy passcode.</span>');return null;}
+    auth={"X-Passcode":pass};
+  }
   const res = await fetch("/api/research", {
     method,
-    headers: { "Content-Type": "application/json", "X-Passcode": pass },
+    headers: { "Content-Type": "application/json", ...auth },
     body: body ? JSON.stringify(body) : undefined,
   });
   let data = {};
